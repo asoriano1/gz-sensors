@@ -16,6 +16,10 @@
 */
 
 #include <algorithm>
+#include <cmath>
+#include <map>
+#include <string>
+#include <vector>
 
 #if defined(_MSC_VER)
   #pragma warning(push)
@@ -59,6 +63,22 @@ class gz::sensors::Lidar::Implementation
 
   /// \brief Sdf sensor.
   public: sdf::Lidar sdfLidar;
+
+  /// \brief Load the intensity model
+  /// \param[in] _sdf The gz:intensity element of the lidar
+  public: void LoadIntensityModel(sdf::ElementPtr _sdf);
+
+  /// \brief Exponent of the range in the intensity
+  public: double intensityExponent{0.0};
+
+  /// \brief Attenuation of the intensity with the range, one way (1/m)
+  public: double intensityAttenuation{0.0};
+
+  /// \brief Range below which the intensity stays constant (m)
+  public: double intensityNearRange{0.0};
+
+  /// \brief Noise added to the intensity, null if there is none
+  public: NoisePtr intensityNoise;
 
   /// \brief Number of channels of the raw lidar buffer
   public: const unsigned int kChannelCount = 3u;
@@ -191,8 +211,49 @@ bool Lidar::Load(const sdf::Sensor &_sdf)
     }
   }
 
+  // Custom element: it is not part of the SDFormat specification
+  auto lidarElem = this->dataPtr->sdfLidar.Element();
+  if (lidarElem && lidarElem->HasElement("gz:intensity"))
+  {
+    this->dataPtr->LoadIntensityModel(lidarElem->GetElement("gz:intensity"));
+  }
+
   this->initialized = true;
   return true;
+}
+
+//////////////////////////////////////////////////
+void Lidar::Implementation::LoadIntensityModel(sdf::ElementPtr _sdf)
+{
+  this->intensityNoise.reset();
+
+  auto read = [&_sdf](const std::string &_name)
+  {
+    const double value = _sdf->Get<double>(_name, 0.0).first;
+    if (std::isfinite(value) && value >= 0.0)
+      return value;
+    gzerr << "The <" << _name << "> of the <gz:intensity> of a lidar must be "
+          << "finite and not negative. Using 0." << std::endl;
+    return 0.0;
+  };
+  this->intensityExponent = read("range_exponent");
+  this->intensityAttenuation = read("attenuation");
+  this->intensityNearRange = read("near_range");
+
+  if (_sdf->HasElement("noise"))
+  {
+    sdf::Noise noiseSdf;
+    noiseSdf.Load(_sdf->GetElement("noise"));
+    if (noiseSdf.Type() == sdf::NoiseType::GAUSSIAN)
+    {
+      this->intensityNoise = NoiseFactory::NewNoiseModel(noiseSdf);
+    }
+    else if (noiseSdf.Type() != sdf::NoiseType::NONE)
+    {
+      gzwarn << "The <gz:intensity> of a lidar only supports Gaussian noise. "
+             << "Its noise is ignored." << std::endl;
+    }
+  }
 }
 
 //////////////////////////////////////////////////
@@ -235,6 +296,37 @@ void Lidar::ApplyNoise()
             this->Clamp(range);
       }
     }
+  }
+}
+
+//////////////////////////////////////////////////
+void Lidar::ApplyIntensityModel()
+{
+  const double exponent = this->dataPtr->intensityExponent;
+  const double attenuation = this->dataPtr->intensityAttenuation;
+  const bool useRange = exponent > 0.0 || attenuation > 0.0;
+  if (!this->laserBuffer || (!useRange && !this->dataPtr->intensityNoise))
+    return;
+
+  const unsigned int count = this->RayCount() * this->VerticalRayCount();
+  for (unsigned int i = 0; i < count; ++i)
+  {
+    float *ray = this->laserBuffer + i * this->dataPtr->kChannelCount;
+    // No return
+    if (!std::isfinite(ray[0]))
+      continue;
+
+    double intensity = ray[1];
+    if (useRange)
+    {
+      const double range = std::max({static_cast<double>(ray[0]),
+          this->dataPtr->intensityNearRange, 1e-3});
+      intensity *= std::pow(range, -exponent) *
+          std::exp(-2.0 * attenuation * (range - 1.0));
+    }
+    if (this->dataPtr->intensityNoise)
+      intensity = this->dataPtr->intensityNoise->Apply(intensity);
+    ray[1] = static_cast<float>(std::max(intensity, 0.0));
   }
 }
 

@@ -63,6 +63,41 @@ namespace gz
       /// want the scan data to contain noise.
       public: void ApplyNoise();
 
+      /// \brief Apply the intensity model to the laser buffer, if one has been
+      /// configured. This should be called before ApplyNoise, so that the
+      /// intensity depends on the true range. By default, the intensity is the
+      /// laser_retro value of the visual that was hit, at any range.
+      /// Rays without a return are not modified.
+      ///
+      /// The intensity of a real lidar also depends on the range r. The model
+      /// is the lidar range equation with the exponent left free, as in Jutzi
+      /// and Gross (2009), "Normalization of lidar intensity data based on
+      /// range and surface incidence angle", equation 3, without the angle:
+      ///
+      ///     intensity = laser_retro * r^-n * exp(-2 * a * (r - 1))
+      ///
+      /// so laser_retro is the intensity at 1 m. The physical equation has
+      /// n = 2 and a = attenuation of the air, but the intensity that real
+      /// sensors report often departs from it, so n and a should be fitted to
+      /// data of the sensor to simulate. Some sensors also lower the intensity
+      /// of near targets: below near_range the intensity stays constant.
+      /// Gaussian noise can be added too:
+      /// \code{.xml}
+      /// <lidar>
+      ///   ...
+      ///   <gz:intensity>
+      ///     <range_exponent>0.23</range_exponent>  <!-- n, default 0 -->
+      ///     <attenuation>0.03</attenuation>        <!-- a, 1/m, default 0 -->
+      ///     <near_range>0.7</near_range>           <!-- m, default 0 -->
+      ///     <noise type="gaussian">
+      ///       <mean>0</mean>
+      ///       <stddev>2</stddev>
+      ///     </noise>
+      ///   </gz:intensity>
+      /// </lidar>
+      /// \endcode
+      public: void ApplyIntensityModel();
+
       /// \brief Publish LaserScan message
       /// \param[in] _now The current time
       /// \return true if the update was successfull

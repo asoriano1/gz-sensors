@@ -15,6 +15,7 @@
  *
 */
 
+#include <cmath>
 #include <cstring>
 #include <gtest/gtest.h>
 
@@ -171,6 +172,9 @@ class GpuLidarSensorTest: public testing::Test,
 
   // Test topics
   public: void Topic(const std::string &_renderEngine);
+
+  // Test the dependence of the intensity on the range
+  public: void IntensityModel(const std::string &_renderEngine);
 };
 
 /////////////////////////////////////////////////
@@ -944,6 +948,121 @@ void GpuLidarSensorTest::Topic(const std::string &_renderEngine)
 }
 
 /////////////////////////////////////////////////
+void GpuLidarSensorTest::IntensityModel(const std::string &_renderEngine)
+{
+  auto *engine = gz::rendering::engine(_renderEngine);
+  if (!engine)
+  {
+    GTEST_SKIP() << "Engine '" << _renderEngine
+              << "' is not supported" << std::endl;
+  }
+  if (_renderEngine == "ogre")
+  {
+    GTEST_SKIP() << "ogre does not return the laser_retro of the visuals"
+              << std::endl;
+  }
+  auto scene = engine->CreateScene("intensity_scene");
+  ASSERT_NE(nullptr, scene);
+
+  // The same surface at 1.5 m (ahead) and at 5 m (45 degrees to the left)
+  auto addBox = [&](double _distance, double _yaw)
+  {
+    auto box = scene->CreateVisual();
+    box->AddGeometry(scene->CreateBox());
+    box->SetLocalPosition(_distance * std::cos(_yaw),
+        _distance * std::sin(_yaw), 0);
+    box->SetLocalRotation(0, 0, _yaw);
+    box->SetUserData("laser_retro", 200);
+    scene->RootVisual()->AddChild(box);
+  };
+  addBox(2, 0);
+  addBox(5.5, GZ_PI / 4);
+
+  gz::sensors::Manager mgr;
+  const unsigned int rays = 5;
+  auto scan = [&](const std::string &_model)
+  {
+    sdf::ElementPtr sensorSdf = GpuLidarToSdf("TestGpuLidar",
+        gz::math::Pose3d::Zero, 30, "/gz/sensors/test/lidar_intensity",
+        rays, 1, -GZ_PI / 2, GZ_PI / 2, 1, 1, 0, 0, 0.01, 0.1, 10, true, true,
+        "TestGpuLidar_frame");
+    std::string text = sensorSdf->ToString("");
+    for (const std::string tag : {"</ray>", "</lidar>"})
+    {
+      const auto at = text.find(tag);
+      if (at != std::string::npos)
+      {
+        text.insert(at, _model);
+        break;
+      }
+    }
+    sdf::SDFPtr parsed(new sdf::SDF());
+    sdf::init(parsed);
+    EXPECT_TRUE(sdf::readString("<sdf version='1.6'><model name='m'>"
+        "<link name='l'>" + text + "</link></model></sdf>", parsed));
+    auto *sensor = mgr.CreateSensor<gz::sensors::GpuLidarSensor>(
+        parsed->Root()->GetElement("model")->GetElement("link")
+        ->GetElement("sensor"));
+    std::vector<double> values;
+    EXPECT_NE(nullptr, sensor);
+    if (!sensor)
+      return values;
+    sensor->SetScene(scene);
+    mgr.RunOnce(std::chrono::steady_clock::duration::zero(), true);
+    EXPECT_NEAR(1.5, sensor->Range(2), 1e-3);
+    EXPECT_NEAR(5.0, sensor->Range(3), 1e-3);
+    EXPECT_DOUBLE_EQ(gz::math::INF_D, sensor->Range(0));
+    // ahead, left, and no return
+    values = {sensor->Retro(2), sensor->Retro(3), sensor->Retro(0)};
+    mgr.Remove(sensor->Id());
+    return values;
+  };
+  auto expectValues = [](const std::vector<double> &_v, double _ahead,
+      double _left, double _tol)
+  {
+    ASSERT_EQ(3u, _v.size());
+    EXPECT_NEAR(_ahead, _v[0], _tol);
+    EXPECT_NEAR(_left, _v[1], _tol);
+    EXPECT_DOUBLE_EQ(0.0, _v[2]);
+  };
+  auto model = [](const std::string &_exponent, const std::string &_attenuation,
+      const std::string &_near)
+  {
+    return "<gz:intensity><range_exponent>" + _exponent + "</range_exponent>"
+        "<attenuation>" + _attenuation + "</attenuation>"
+        "<near_range>" + _near + "</near_range></gz:intensity>";
+  };
+
+  // By default the intensity is laser_retro at any range
+  expectValues(scan(""), 200, 200, 0.1);
+  expectValues(scan("<gz:intensity/>"), 200, 200, 0.1);
+  expectValues(scan(model("0", "0", "3")), 200, 200, 0.1);
+  // Inverse square
+  expectValues(scan(model("2", "0", "0")), 200 / 2.25, 200 / 25.0, 0.1);
+  // Attenuation
+  expectValues(scan(model("0", "0.1", "0")),
+      200 * std::exp(-0.1), 200 * std::exp(-0.8), 0.1);
+  // Both, constant below near_range
+  expectValues(scan(model("0.5", "0.05", "4")),
+      200 / 2.0 * std::exp(-0.3), 200 / std::sqrt(5) * std::exp(-0.4), 0.1);
+  // Negative values are ignored
+  expectValues(scan(model("-1", "-1", "-1")), 200, 200, 0.1);
+
+  // Noise: a different value each time, around the right one
+  const std::string noisy = "<gz:intensity><range_exponent>0</range_exponent>"
+      "<noise type='gaussian'><mean>10</mean>"
+      "<stddev>1</stddev></noise></gz:intensity>";
+  const auto first = scan(noisy);
+  const auto second = scan(noisy);
+  expectValues(first, 210, 210, 6);
+  expectValues(second, 210, 210, 6);
+  EXPECT_NE(first[0], second[0]);
+
+  engine->DestroyScene(scene);
+  gz::rendering::unloadEngine(engine->Name());
+}
+
+/////////////////////////////////////////////////
 #ifdef __APPLE__
 TEST_P(GpuLidarSensorTest, DISABLED_CreateGpuLidar)
 #else
@@ -998,6 +1117,17 @@ TEST_P(GpuLidarSensorTest, Topic)
 {
   gz::common::Console::SetVerbosity(4);
   Topic(GetParam());
+}
+
+/////////////////////////////////////////////////
+#ifdef __APPLE__
+TEST_P(GpuLidarSensorTest, DISABLED_IntensityModel)
+#else
+TEST_P(GpuLidarSensorTest, IntensityModel)
+#endif
+{
+  gz::common::Console::SetVerbosity(4);
+  IntensityModel(GetParam());
 }
 
 INSTANTIATE_TEST_SUITE_P(GpuLidarSensor, GpuLidarSensorTest,

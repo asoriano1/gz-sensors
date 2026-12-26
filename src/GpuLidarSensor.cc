@@ -272,6 +272,9 @@ bool GpuLidarSensor::Update(const std::chrono::steady_clock::duration &_now)
 
   this->Render();
 
+  // The intensity depends on the true range, so it goes before the noise.
+  this->ApplyIntensityModel();
+
   // Apply noise before publishing the data.
   this->ApplyNoise();
 
